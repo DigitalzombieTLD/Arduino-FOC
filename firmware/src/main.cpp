@@ -21,6 +21,7 @@ BLDCDriver3PWM driver(PIN_DRV_IN1, PIN_DRV_IN2, PIN_DRV_IN3, PIN_DRV_EN);
 LowsideCurrentSense currentSense(CS_MV_PER_A, PIN_CS_A, PIN_CS_B);
 
 static Telemetry tel;
+static bool encoderFault = false;
 
 static void publishState(SystemState s) {
   tel.state = s;
@@ -28,7 +29,7 @@ static void publishState(SystemState s) {
 }
 
 static void fail(const char* msg) {
-  Serial.println(msg);
+  if (*msg) Serial.println(msg);
   publishState(SystemState::Failed);
   motor.disable();
 }
@@ -81,7 +82,23 @@ void setup() {
   sensor.init(&encoderSPI);
   motor.linkSensor(&sensor);
   sensor.update();
-  Serial.printf("encoder angle: %.1f deg (turn the rotor by hand: the value must change)\n", sensor.getAngle() * RAD_TO_DEG);
+
+  // Encoder self-test before anything moves: a dead/unpowered encoder reads a constant
+  // 0 deg (MISO stuck low) or 360 deg (MISO stuck high).
+  float aMin = 1e9f, aMax = -1e9f;
+  for (int i = 0; i < 20; i++) {
+    float a = sensor.getSensorAngle() * RAD_TO_DEG;
+    aMin = min(aMin, a);
+    aMax = max(aMax, a);
+    delay(5);
+  }
+  Serial.printf("encoder angle: %.2f deg (spread %.3f deg)\n", sensor.getSensorAngle() * RAD_TO_DEG, aMax - aMin);
+  if (aMin == aMax && (aMin < 0.01f || aMin > 359.9f)) {
+    encoderFault = true;
+    Serial.println(F("ERR: encoder not responding (constant 0/360 deg). Check: encoder 3V3 supply, GND shared with the ESP32,"));
+    Serial.println(F("     CSn=IO6 CLK=IO44 MISO=IO46 MOSI=IO39. Motor stays off. Live angle follows; reset after fixing."));
+    return fail("");
+  }
 
   // --- driver ---
   driver.voltage_power_supply = SUPPLY_VOLTAGE;
@@ -136,6 +153,10 @@ void setup() {
 
 void loop() {
   if (tel.state != SystemState::Running) {
+    if (encoderFault) {  // live raw angle for wiring debugging
+      Serial.printf("raw encoder: %.2f deg\n", sensor.getSensorAngle() * RAD_TO_DEG);
+      delay(500);
+    }
     delay(10);
     return;
   }
